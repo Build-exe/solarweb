@@ -1,40 +1,48 @@
-(() => {
-  const form = document.querySelector("#productForm"), list = document.querySelector("#productList"),
-    msg = document.querySelector("#productMessage"), dash = document.querySelector("#dashboard");
-  let items = [], editing = null;
-  const call = (url, options = {}) => api(url, options);
-  const reset = () => { editing = null; form.reset(); form.querySelector("[type=submit]").textContent = "Add product"; };
+const express = require("express");
+const crypto = require("crypto");
 
-  async function load() {
-    try {
-      const [cats, products] = await Promise.all([call("/api/categories"), call("/api/admin/products")]);
-      items = products;
-      form.categoryId.innerHTML = cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
-      list.innerHTML = items.length ? `<table class="admin-table">${items.map(p => `<tr><td>${esc(p.name)}</td><td>${esc(p.sku)}</td><td>${money(p.price_paise)}</td><td>${p.stock_quantity} in stock</td><td>${p.is_active ? "Visible" : "Hidden"}</td><td><button type="button" data-edit="${p.id}">Edit</button></td></tr>`).join("")}</table>` : "No products yet.";
-    } catch (e) { msg.textContent = e.message; }
+module.exports = (auth, dbPool) => {
+  const router = express.Router();
+  router.use(auth);
+  const text = (v, max) => String(v ?? "").trim().slice(0, max);
+  const whole = v => (v === "" || v == null ? null : Number(v));
+  const isWhole = v => v === null || (Number.isSafeInteger(v) && v >= 0 && v <= 1000000);
+
+  function read(b = {}) {
+    const p = {
+      category_id: Number(b.categoryId), name: text(b.name, 160), sku: text(b.sku, 60),
+      description: text(b.description, 3000), price_paise: Math.round(Number(b.priceRupees) * 100),
+      stock_quantity: Number(b.stock), wattage: whole(b.wattage), warranty_years: whole(b.warrantyYears),
+      image_url: text(b.imageUrl, 500) || null, is_active: b.isActive ? 1 : 0
+    };
+    const ok = p.name && p.sku && Number.isSafeInteger(p.category_id) && p.category_id > 0 &&
+      Number.isSafeInteger(p.price_paise) && p.price_paise >= 100 &&
+      p.stock_quantity !== null && isWhole(p.stock_quantity) && isWhole(p.wattage) && isWhole(p.warranty_years) &&
+      (!p.image_url || p.image_url.startsWith("https://"));
+    return ok ? p : null;
   }
-  list.addEventListener("click", e => {
-    const p = items.find(x => x.id === Number(e.target.dataset.edit));
-    if (!p) return;
-    editing = p.id;
-    const values = { categoryId: p.category_id, name: p.name, sku: p.sku, description: p.description || "",
-      priceRupees: p.price_paise / 100, stock: p.stock_quantity, wattage: p.wattage ?? "",
-      warrantyYears: p.warranty_years ?? "", imageUrl: p.image_url || "" };
-    for (const [k, v] of Object.entries(values)) form.elements[k].value = v;
-    form.elements.isActive.checked = Boolean(p.is_active);
-    form.querySelector("[type=submit]").textContent = "Save product";
-    form.scrollIntoView();
+  const fail = (e, res, next) => e.code === "ER_DUP_ENTRY"
+    ? res.status(409).json({ error: "That SKU is already in use." }) : next(e);
+
+  router.get("/", async (_req, res, next) => {
+    try { const [rows] = await dbPool().query("SELECT * FROM products ORDER BY created_at DESC"); res.json(rows); }
+    catch (e) { next(e); }
   });
-  form.addEventListener("submit", async e => {
-    e.preventDefault();
+  router.post("/", async (req, res, next) => {
+    const p = read(req.body);
+    if (!p) return res.status(400).json({ error: "Check the product fields. Image links must start with https://" });
+    p.slug = `${p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 150)}-${crypto.randomBytes(3).toString("hex")}`;
+    try { await dbPool().query("INSERT INTO products SET ?", [p]); res.status(201).json({ message: "Product added." }); }
+    catch (e) { fail(e, res, next); }
+  });
+  router.put("/:id", async (req, res, next) => {
+    const p = read(req.body), id = Number(req.params.id);
+    if (!p || !Number.isSafeInteger(id)) return res.status(400).json({ error: "Check the product fields." });
     try {
-      const d = await call(editing ? `/api/admin/products/${editing}` : "/api/admin/products",
-        { method: editing ? "PUT" : "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))) });
-      msg.textContent = d.message; reset(); await load();
-    } catch (err) { msg.textContent = err.message; }
+      const [r] = await dbPool().query("UPDATE products SET ? WHERE id=?", [p, id]);
+      if (!r.affectedRows) return res.status(404).json({ error: "Product not found." });
+      res.json({ message: "Product saved." });
+    } catch (e) { fail(e, res, next); }
   });
-  document.querySelector("#productCancel").addEventListener("click", reset);
-  const visible = () => !dash.classList.contains("admin-hidden");
-  new MutationObserver(() => visible() && load()).observe(dash, { attributeFilter: ["class"] });
-  if (visible()) load();
-})();
+  return router;
+};

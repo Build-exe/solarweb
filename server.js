@@ -296,6 +296,8 @@ app.patch("/api/admin/quotes/:id/status",auth,async(req,res,next)=>{
   }catch(e){next(e);}
 });
 
+app.use("/api/admin/products",require("./routes/admin-products")(auth,dbPool));
+
 app.get("*",(req,res,next)=>{if(req.path.startsWith("/api/"))return next();res.sendFile(path.join(__dirname,"public","index.html"));});
 app.use((req,res)=>res.status(404).json({error:"Not found"}));
 app.use((err,_req,res,_next)=>{console.error("Request failed:",err.message);res.status(err.status||500).json({error:err.status?err.message:"Something went wrong. Please try again later."});});
